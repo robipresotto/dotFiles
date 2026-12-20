@@ -1,0 +1,47 @@
+name: Dependabot auto-merge
+
+# Full-auto tier (public repo — free plan supports native auto-merge here).
+# Enables GitHub auto-merge (squash) for non-major Dependabot PRs; the
+# required CI checks decide WHEN they land (nothing merges unless swift
+# build+test and the docker image build are green). Majors stay human.
+# Exits quietly if protection isn't armed yet (so this never red-noises).
+# Never checks out PR code.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  auto-merge:
+    name: auto-merge
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+
+    steps:
+      - name: Dependabot metadata
+        uses: dependabot/fetch-metadata@v2
+        id: metadata
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Enable auto-merge (squash) when armed and non-major
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+        run: |
+          if [ "$UPDATE_TYPE" = "version-update:semver-major" ]; then
+            echo "::notice::major update — held for human review"
+            exit 0
+          fi
+          contexts=$(gh api "repos/${GITHUB_REPOSITORY}/branches/main/protection/required_status_checks" \
+            --jq '.contexts // [] | length' 2>/dev/null || echo 0)
+          if [ "$contexts" -lt 1 ]; then
+            echo "::notice::main has no required status checks yet — auto-merge idle."
+            exit 0
+          fi
+          gh pr merge --auto --squash "$PR_URL"
