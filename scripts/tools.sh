@@ -168,7 +168,7 @@ install_brew_items() {
         brew install $flag "$item" || { echo -e "  ${C_RED}⚠️  failed to install $kind: $item${C_RESET}"; failed=$((failed+1)); }
       fi
     fi
-  done < <(jq -r ".brew.$kind[]?" "$merged")
+  done < <(jq -r ".brew.${kind}[]?" "$merged")
   [[ $failed -eq 0 ]] || echo -e "  ${C_YELLOW}$failed $kind item(s) failed${C_RESET}"
   return 0
 }
@@ -225,7 +225,7 @@ cmd_status() {
         [[ -n "$item" ]] || continue
         short="${item##*/}"
         $checked "$short" || missing+="$item "
-      done < <(jq -r ".brew.$kind[]?" "$f")
+      done < <(jq -r ".brew.${kind}[]?" "$f")
       if [[ -n "$missing" ]]; then
         echo -e "  ${kind%?}: ${C_RED}missing →${C_RESET} $missing"
       else
