@@ -1,52 +1,94 @@
 name: Dependabot auto-merge
 
-# Full-auto tier (public repo — free plan supports native auto-merge here).
-# Enables GitHub auto-merge (squash) for non-major Dependabot PRs; the
-# required CI checks decide WHEN they land (nothing merges unless swift
-# build+test and the docker image build are green). Majors stay human.
-# Exits quietly if protection isn't armed yet (so this never red-noises).
-# Never checks out PR code.
+# Full-auto tier for a PUBLIC repo (free plan allows branch protection + native
+# auto-merge here, unlike the private Presotto repos).
+#
+# Deliberately uses NO actions at all — no `uses:` lines. This account blocks
+# non-GitHub actions (that's what killed dependabot/fetch-metadata as a
+# startup_failure and swift-actions/setup-swift as a step failure), and a
+# zero-action job has nothing to approve and nothing to check out. Everything
+# runs through the preinstalled `gh` CLI against the REST API.
+#
+# Merge only happens when ALL of: the PR is dependabot's; the bump is provably
+# non-major (or CVE-labelled); main is armed with required status checks; and
+# those checks go green — GitHub merges it itself, this workflow only arms it.
+# Anything we cannot classify is held for a human. Never exits non-zero for a
+# policy hold, so it can't email on every PR.
 
 on:
   pull_request_target:
     types: [opened, synchronize, reopened]
-  # TEMP DIAGNOSTIC (remove after triage): a scheduled run compiles this exact
-  # file without a PR event. Green-but-skipped => file is fine, the failure is
-  # event-specific. startup_failure => the file itself is rejected by Actions.
-  schedule:
-    - cron: '*/5 * * * *'
 
 permissions:
   contents: read
   pull-requests: write
 
 jobs:
-  auto-merge:
+  arm:
     name: auto-merge
     runs-on: ubuntu-latest
     if: github.event.pull_request.user.login == 'dependabot[bot]'
 
     steps:
-      - name: Dependabot metadata
-        uses: dependabot/fetch-metadata@v2
-        id: metadata
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Enable auto-merge (squash) when armed and non-major
+      - name: Arm auto-merge (squash) for non-major bumps
+        # PR titles/labels are attacker-controllable text: passed via env, never
+        # interpolated into the script body.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          TITLE: ${{ github.event.pull_request.title }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
-          if [ "$UPDATE_TYPE" = "version-update:semver-major" ]; then
-            echo "::notice::major update — held for human review"
+          set -eu
+
+          # Dependabot titles are machine-generated: "… from <old> to <new>".
+          # Compare the leading numeric component of each. Anything we can't
+          # read unambiguously (group PRs, commit/hash pins, empty majors) is a
+          # HOLD — never an arm. Every branch below sets $verdict explicitly.
+          old=$(printf '%s\n' "$TITLE" | sed -nE 's/.*[Ff]rom ([^ ]+) to ([^ ]+).*/\1/p')
+          new=$(printf '%s\n' "$TITLE" | sed -nE 's/.*[Ff]rom ([^ ]+) to ([^ ]+).*/\2/p')
+          om=$(printf '%s' "$old" | sed -E 's/^v//; s/[^0-9].*$//' | head -1)
+          nm=$(printf '%s' "$new" | sed -E 's/^v//; s/[^0-9].*$//' | head -1)
+          # newline-free tokens: title text must not be able to forge log markers
+          old=$(printf '%s' "$old" | head -1); new=$(printf '%s' "$new" | head -1)
+
+          verdict=hold
+          reason=""
+          case "$TITLE$LABELS" in
+            *security*|*Security*|*CVE*) verdict=arm; reason="security update — semver class irrelevant, checks still gate it" ;;
+          esac
+          if [ "$verdict" = hold ]; then
+            if [ -z "$old" ] || [ -z "$new" ]; then
+              reason="cannot classify: no 'from X to Y' in title"
+            else
+              case "$om" in ''|*[!0-9]*) reason="non-numeric old version ($old)"; om="" ;; esac
+              case "$nm" in ''|*[!0-9]*) reason="non-numeric new version ($new)"; nm="" ;; esac
+              if [ -n "$om" ] && [ -n "$nm" ]; then
+                if [ "$nm" -gt "$om" ]; then
+                  reason="major update ($old → $new)"
+                else
+                  verdict=arm; reason="non-major update ($old → $new)"
+                fi
+              fi
+            fi
+          fi
+
+          if [ "$verdict" != arm ]; then
+            # A policy hold is not a failure: exit 0 so it never emails per PR.
+            echo "::notice::held for human review — $reason"
             exit 0
           fi
-          contexts=$(gh api "repos/${GITHUB_REPOSITORY}/branches/main/protection/required_status_checks" \
-            --jq '.contexts // [] | length' 2>/dev/null || echo 0)
-          if [ "$contexts" -lt 1 ]; then
-            echo "::notice::main has no required status checks yet — auto-merge idle."
+          printf '%s\n' "$reason"
+
+          # Arm only where protection actually exists; otherwise this workflow
+          # is a no-op (the nightly local round is the merge engine).
+          contexts=$(gh api "repos/$REPO/branches/main/protection/required_status_checks" \
+            --jq '.contexts | length' 2>/dev/null || echo 0)
+          if [ "${contexts:-0}" -lt 1 ]; then
+            echo "::notice::main has no required status checks yet — auto-merge idle. Arm with ops/setup-repo-automation.sh"
             exit 0
           fi
-          gh pr merge --auto --squash "$PR_URL"
+
+          gh pr merge --auto --squash "$PR" --repo "$REPO"
+          echo "auto-merge armed for #$PR — it lands when the required checks turn green"
