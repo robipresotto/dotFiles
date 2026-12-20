@@ -6,11 +6,12 @@ name: Dependabot auto-merge
 # TRIGGER CHOICE: `workflow_run`, not `pull_request_target`. On this account
 # every pull_request_target attempt ended in "startup_failure" — with a
 # third-party action and with a rewritten zero-action one — while the same job
-# starts fine on push (50615123838) and schedule. workflow_run also has better
-# timing: it fires when CI finishes, so we arm only after the gate is green.
+# starts fine on push (50615123838) and on schedule. workflow_run also has
+# better timing: it fires when CI finishes, so we arm only after the gate is
+# green, and it runs base-branch code with no PR checkout.
 #
-# No actions are used at all (no checkout: this job must never touch PR code)
-# and everything goes through the runner's preinstalled gh CLI.
+# No actions are used at all. Everything goes through the runner's preinstalled
+# gh CLI, with JSON parsed by python3 (gh's --jq echoed raw JSON on the runner).
 #
 # Merge happens only when ALL of: the PR is dependabot's; CI is green; the bump
 # is provably non-major (or CVE/automerge labelled); main is armed with required
@@ -49,18 +50,47 @@ jobs:
           # annotations are public — so the run reports how far it got.
           echo "::notice::stage=start run=$RUN_ID"
 
-          PR=$(gh api "repos/$REPO/actions/runs/$RUN_ID/pulls" --jq '.[0].number' 2>/dev/null || echo '')
-          [ -n "$PR" ] || { echo "::notice::stage=idle reason=no linked PR"; exit 0; }
+          # Shape-tolerant parsing: this endpoint has returned both a bare array
+          # and {"pull_requests": […]}.
+          prjson=$(gh api "repos/$REPO/actions/runs/$RUN_ID/pulls" 2>/dev/null || echo '[]')
+          PR=$(printf '%s' "$prjson" | python3 -c '
+          import sys, json
+          try:
+              d = json.load(sys.stdin)
+          except Exception:
+              d = []
+          if isinstance(d, dict):
+              d = d.get("pull_requests") or d.get("items") or []
+          print(d[0].get("number", "") if d else "")')
+          case "$PR" in ''|*[!0-9]*)
+            echo "::notice::stage=idle reason=no linked PR"
+            exit 0 ;;
+          esac
           echo "::notice::stage=linked pr=$PR"
 
-          author=$(gh pr view "$PR" --repo "$REPO" --json author --jq '.author.login' 2>/dev/null || echo '')
+          # One call for all three fields, then split them out in python.
+          meta=$(gh pr view "$PR" --repo "$REPO" --json author,title,labels 2>/dev/null || echo '{}')
+          author=$(printf '%s' "$meta" | python3 -c '
+          import sys, json
+          try: d = json.load(sys.stdin)
+          except Exception: d = {}
+          print((d.get("author") or {}).get("login", ""))')
           if [ "$author" != "dependabot[bot]" ]; then
             echo "::notice::stage=idle pr=$PR reason=author=${author:-unknown}"
             exit 0
           fi
 
-          title=$(gh pr view "$PR" --repo "$REPO" --json title --jq '.title' 2>/dev/null || echo '')
-          labels=$(gh pr view "$PR" --repo "$REPO" --json labels --jq '[.labels[].name] | join(",")' 2>/dev/null || echo '')
+          title=$(printf '%s' "$meta" | python3 -c '
+          import sys, json
+          try: d = json.load(sys.stdin)
+          except Exception: d = {}
+          print((d.get("title") or "").replace("\n", " ").replace("\r", " "))')
+          labels=$(printf '%s' "$meta" | python3 -c '
+          import sys, json
+          try: d = json.load(sys.stdin)
+          except Exception: d = {}
+          print(",".join((l.get("name") or "") for l in (d.get("labels") or [])))')
+          echo "::notice::stage=classified pr=$PR labels=$labels"
 
           # Dependabot titles are machine-generated: "… from <old> to <new>".
           # Anything unreadable (group PRs, hash pins, non-numeric majors) is a
@@ -98,8 +128,13 @@ jobs:
 
           # Idle until protection with required checks exists (that lives in repo
           # settings: ops/setup-repo-automation.sh or the browser checklist).
-          contexts=$(gh api "repos/$REPO/branches/main/protection/required_status_checks" \
-            --jq '.contexts | length' 2>/dev/null || echo 0)
+          ctxjson=$(gh api "repos/$REPO/branches/main/protection/required_status_checks" 2>/dev/null || echo '{}')
+          contexts=$(printf '%s' "$ctxjson" | python3 -c '
+          import sys, json
+          try: d = json.load(sys.stdin)
+          except Exception: d = {}
+          if not isinstance(d, dict): d = {}
+          print(len(d.get("contexts") or d.get("checks") or []))')
           case "$contexts" in ''|*[!0-9]*) contexts=0 ;; esac
           if [ "$contexts" -lt 1 ]; then
             echo "::notice::stage=idle pr=$PR reason=protection-unarmed (run ops/setup-repo-automation.sh)"
