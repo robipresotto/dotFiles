@@ -3,21 +3,24 @@ name: Dependabot auto-merge
 # Full-auto tier for a PUBLIC repo (free plan allows branch protection + native
 # auto-merge here, unlike the private Presotto repos).
 #
-# Deliberately uses NO actions at all — no `uses:` lines. This account blocks
-# non-GitHub actions (that's what killed dependabot/fetch-metadata as a
-# startup_failure and swift-actions/setup-swift as a step failure), and a
-# zero-action job has nothing to approve and nothing to check out. Everything
-# runs through the preinstalled `gh` CLI against the REST API.
+# TRIGGER CHOICE: `workflow_run`, not `pull_request_target`. On this account
+# every pull_request_target attempt — with a third-party action, and with a
+# rewritten action-free one — ended in "startup_failure", while the identical
+# job starts fine on push/schedule (probes: 50615123838, dotFiles __am_probe
+# 0d1472b). workflow_run also has better timing: it fires when CI has actually
+# finished, so we arm only after the gate went green.
 #
-# Merge only happens when ALL of: the PR is dependabot's; the bump is provably
-# non-major (or CVE-labelled); main is armed with required status checks; and
-# those checks go green — GitHub merges it itself, this workflow only arms it.
-# Anything we cannot classify is held for a human. Never exits non-zero for a
-# policy hold, so it can't email on every PR.
+# Uses NO actions at all (no checkout — this job must never see PR code) and
+# talks to the REST API through the runner's preinstalled gh CLI.
+#
+# Merge happens only when ALL of: the PR is dependabot's; CI is green; the bump
+# is provably non-major (or CVE-labelled); main is armed with required status
+# checks. Unclassifiable → held for a human. Policy holds exit 0 (no emails).
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
 
 permissions:
   contents: read
@@ -27,43 +30,55 @@ jobs:
   arm:
     name: auto-merge
     runs-on: ubuntu-latest
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
 
     steps:
-      - name: Arm auto-merge (squash) for non-major bumps
-        # PR titles/labels are attacker-controllable text: passed via env, never
-        # interpolated into the script body.
+      - name: Arm auto-merge (squash) for non-major dependabot bumps
+        # Everything below is data from the PR, never interpolated into the
+        # script body — it arrives via files/stdin from the API.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          TITLE: ${{ github.event.pull_request.title }}
-          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           set -eu
 
+          PR=$(gh api "actions/runs/$RUN_ID/pulls" --jq '.[0].number' 2>/dev/null || echo '')
+          [ -n "$PR" ] || { echo "::notice::run is not linked to a same-repo PR — idle"; exit 0; }
+
+          author=$(gh pr view "$PR" --repo "$REPO" --json author --jq '.author.login')
+          if [ "$author" != "dependabot[bot]" ]; then
+            echo "::notice::#$PR author is $author, not dependabot — idle"
+            exit 0
+          fi
+
+          title=$(gh pr view "$PR" --repo "$REPO" --json title --jq '.title')
+          labels=$(gh pr view "$PR" --repo "$REPO" --json labels --jq '[.labels[].name] | join(",")')
+
           # Dependabot titles are machine-generated: "… from <old> to <new>".
-          # Compare the leading numeric component of each. Anything we can't
-          # read unambiguously (group PRs, commit/hash pins, empty majors) is a
-          # HOLD — never an arm. Every branch below sets $verdict explicitly.
-          old=$(printf '%s\n' "$TITLE" | sed -nE 's/.*[Ff]rom ([^ ]+) to ([^ ]+).*/\1/p')
-          new=$(printf '%s\n' "$TITLE" | sed -nE 's/.*[Ff]rom ([^ ]+) to ([^ ]+).*/\2/p')
-          om=$(printf '%s' "$old" | sed -E 's/^v//; s/[^0-9].*$//' | head -1)
-          nm=$(printf '%s' "$new" | sed -E 's/^v//; s/[^0-9].*$//' | head -1)
-          # newline-free tokens: title text must not be able to forge log markers
-          old=$(printf '%s' "$old" | head -1); new=$(printf '%s' "$new" | head -1)
+          # Anything unreadable (group PRs, hash pins, non-numeric majors) is a
+          # HOLD — never an arm.
+          old=$(printf '%s\n' "$title" | sed -nE 's/.*[Ff]rom ([^ ]+) to ([^ ]+).*/\1/p' | head -1)
+          new=$(printf '%s\n' "$title" | sed -nE 's/.*[Ff]rom ([^ ]+) to ([^ ]+).*/\2/p' | head -1)
+          om=$(printf '%s' "$old" | sed -E 's/^v//; s/[^0-9].*$//')
+          nm=$(printf '%s' "$new" | sed -E 's/^v//; s/[^0-9].*$//')
 
           verdict=hold
           reason=""
-          case "$TITLE$LABELS" in
-            *security*|*Security*|*CVE*) verdict=arm; reason="security update — semver class irrelevant, checks still gate it" ;;
+          case ",$labels," in
+            *,security,*) verdict=arm; reason="security-labelled PR — semver class irrelevant, green CI is the gate" ;;
+          esac
+          case ",$labels," in
+            *,automerge,*) verdict=arm; reason="automerge label set by a human" ;;
           esac
           if [ "$verdict" = hold ]; then
             if [ -z "$old" ] || [ -z "$new" ]; then
               reason="cannot classify: no 'from X to Y' in title"
             else
-              case "$om" in ''|*[!0-9]*) reason="non-numeric old version ($old)"; om="" ;; esac
-              case "$nm" in ''|*[!0-9]*) reason="non-numeric new version ($new)"; nm="" ;; esac
+              case "$om" in ''|*[!0-9]*) reason="non-numeric old version ($old)" ;; esac
+              case "$nm" in ''|*[!0-9]*) reason="non-numeric new version ($new)" ;; esac
               if [ -n "$om" ] && [ -n "$nm" ]; then
                 if [ "$nm" -gt "$om" ]; then
                   reason="major update ($old → $new)"
@@ -73,16 +88,13 @@ jobs:
               fi
             fi
           fi
-
           if [ "$verdict" != arm ]; then
-            # A policy hold is not a failure: exit 0 so it never emails per PR.
             echo "::notice::held for human review — $reason"
             exit 0
           fi
-          printf '%s\n' "$reason"
 
-          # Arm only where protection actually exists; otherwise this workflow
-          # is a no-op (the nightly local round is the merge engine).
+          # Idle until protection with required checks exists (that part lives in
+          # repo settings: ops/setup-repo-automation.sh or the browser checklist).
           contexts=$(gh api "repos/$REPO/branches/main/protection/required_status_checks" \
             --jq '.contexts | length' 2>/dev/null || echo 0)
           if [ "${contexts:-0}" -lt 1 ]; then
@@ -91,4 +103,4 @@ jobs:
           fi
 
           gh pr merge --auto --squash "$PR" --repo "$REPO"
-          echo "auto-merge armed for #$PR — it lands when the required checks turn green"
+          echo "auto-merge armed for #$PR ($reason) — lands when required checks are green"
