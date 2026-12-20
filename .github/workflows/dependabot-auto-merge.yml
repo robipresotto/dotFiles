@@ -4,18 +4,18 @@ name: Dependabot auto-merge
 # auto-merge here, unlike the private Presotto repos).
 #
 # TRIGGER CHOICE: `workflow_run`, not `pull_request_target`. On this account
-# every pull_request_target attempt — with a third-party action, and with a
-# rewritten action-free one — ended in "startup_failure", while the identical
-# job starts fine on push/schedule (probes: 50615123838, dotFiles __am_probe
-# 0d1472b). workflow_run also has better timing: it fires when CI has actually
-# finished, so we arm only after the gate went green.
+# every pull_request_target attempt ended in "startup_failure" — with a
+# third-party action and with a rewritten zero-action one — while the same job
+# starts fine on push (50615123838) and schedule. workflow_run also has better
+# timing: it fires when CI finishes, so we arm only after the gate is green.
 #
-# Uses NO actions at all (no checkout — this job must never see PR code) and
-# talks to the REST API through the runner's preinstalled gh CLI.
+# No actions are used at all (no checkout: this job must never touch PR code)
+# and everything goes through the runner's preinstalled gh CLI.
 #
 # Merge happens only when ALL of: the PR is dependabot's; CI is green; the bump
-# is provably non-major (or CVE-labelled); main is armed with required status
-# checks. Unclassifiable → held for a human. Policy holds exit 0 (no emails).
+# is provably non-major (or CVE/automerge labelled); main is armed with required
+# status checks. Unclassifiable → held for a human. Policy holds exit 0 so the
+# workflow can never email on every PR.
 
 on:
   workflow_run:
@@ -36,8 +36,8 @@ jobs:
 
     steps:
       - name: Arm auto-merge (squash) for non-major dependabot bumps
-        # Everything below is data from the PR, never interpolated into the
-        # script body — it arrives via files/stdin from the API.
+        # PR data arrives from the API into variables — never interpolated into
+        # the script body, so a crafted title cannot inject shell or log lines.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -45,32 +45,35 @@ jobs:
         run: |
           set -eu
 
-          PR=$(gh api "actions/runs/$RUN_ID/pulls" --jq '.[0].number' 2>/dev/null || echo '')
-          [ -n "$PR" ] || { echo "::notice::run is not linked to a same-repo PR — idle"; exit 0; }
+          # Stage notices: log downloads on this account need a token, but
+          # annotations are public — so the run reports how far it got.
+          echo "::notice::stage=start run=$RUN_ID"
 
-          author=$(gh pr view "$PR" --repo "$REPO" --json author --jq '.author.login')
+          PR=$(gh api "repos/$REPO/actions/runs/$RUN_ID/pulls" --jq '.[0].number' 2>/dev/null || echo '')
+          [ -n "$PR" ] || { echo "::notice::stage=idle reason=no linked PR"; exit 0; }
+          echo "::notice::stage=linked pr=$PR"
+
+          author=$(gh pr view "$PR" --repo "$REPO" --json author --jq '.author.login' 2>/dev/null || echo '')
           if [ "$author" != "dependabot[bot]" ]; then
-            echo "::notice::#$PR author is $author, not dependabot — idle"
+            echo "::notice::stage=idle pr=$PR reason=author=${author:-unknown}"
             exit 0
           fi
 
-          title=$(gh pr view "$PR" --repo "$REPO" --json title --jq '.title')
-          labels=$(gh pr view "$PR" --repo "$REPO" --json labels --jq '[.labels[].name] | join(",")')
+          title=$(gh pr view "$PR" --repo "$REPO" --json title --jq '.title' 2>/dev/null || echo '')
+          labels=$(gh pr view "$PR" --repo "$REPO" --json labels --jq '[.labels[].name] | join(",")' 2>/dev/null || echo '')
 
           # Dependabot titles are machine-generated: "… from <old> to <new>".
           # Anything unreadable (group PRs, hash pins, non-numeric majors) is a
           # HOLD — never an arm.
           old=$(printf '%s\n' "$title" | sed -nE 's/.*[Ff]rom ([^ ]+) to ([^ ]+).*/\1/p' | head -1)
           new=$(printf '%s\n' "$title" | sed -nE 's/.*[Ff]rom ([^ ]+) to ([^ ]+).*/\2/p' | head -1)
-          om=$(printf '%s' "$old" | sed -E 's/^v//; s/[^0-9].*$//')
-          nm=$(printf '%s' "$new" | sed -E 's/^v//; s/[^0-9].*$//')
+          om=$(printf '%s' "$old" | sed -E 's/^v//; s/[^0-9].*$//' | head -1)
+          nm=$(printf '%s' "$new" | sed -E 's/^v//; s/[^0-9].*$//' | head -1)
 
           verdict=hold
           reason=""
           case ",$labels," in
-            *,security,*) verdict=arm; reason="security-labelled PR — semver class irrelevant, green CI is the gate" ;;
-          esac
-          case ",$labels," in
+            *,security,*) verdict=arm; reason="security-labelled — green CI is the gate" ;;
             *,automerge,*) verdict=arm; reason="automerge label set by a human" ;;
           esac
           if [ "$verdict" = hold ]; then
@@ -89,18 +92,19 @@ jobs:
             fi
           fi
           if [ "$verdict" != arm ]; then
-            echo "::notice::held for human review — $reason"
+            echo "::notice::stage=held pr=$PR reason=$reason"
             exit 0
           fi
 
-          # Idle until protection with required checks exists (that part lives in
-          # repo settings: ops/setup-repo-automation.sh or the browser checklist).
+          # Idle until protection with required checks exists (that lives in repo
+          # settings: ops/setup-repo-automation.sh or the browser checklist).
           contexts=$(gh api "repos/$REPO/branches/main/protection/required_status_checks" \
             --jq '.contexts | length' 2>/dev/null || echo 0)
-          if [ "${contexts:-0}" -lt 1 ]; then
-            echo "::notice::main has no required status checks yet — auto-merge idle. Arm with ops/setup-repo-automation.sh"
+          case "$contexts" in ''|*[!0-9]*) contexts=0 ;; esac
+          if [ "$contexts" -lt 1 ]; then
+            echo "::notice::stage=idle pr=$PR reason=protection-unarmed (run ops/setup-repo-automation.sh)"
             exit 0
           fi
 
           gh pr merge --auto --squash "$PR" --repo "$REPO"
-          echo "auto-merge armed for #$PR ($reason) — lands when required checks are green"
+          echo "::notice::stage=armed pr=$PR reason=$reason (lands on green)"
