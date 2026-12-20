@@ -1,9 +1,12 @@
 version: 2
 
-# dotFiles: shell/zsh configuration — no dependency manifests exist for
-# dependabot to manage today (no Brewfile/package.json/requirements).
-# The github-actions entry is future-proofing: it starts tracking the day a
-# workflow is added, with zero cost until then.
+# dotFiles: shell/zsh configuration. No dependency manifests exist for
+# dependabot to manage (no Brewfile/package.json/requirements), so the only
+# real ecosystem is the actions pins in .github/workflows/ci.yml.
+#
+# NOTE (learned the hard way, 2026-12-20): an ecosystem entry with no files to
+# manage is NOT idle — the update job fails with dependency_file_not_found and
+# shows as a red check. Keep this entry only while workflows exist (they do).
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -15,3 +18,4 @@ updates:
     commit-message:
       prefix: "deps(ci)"
     labels: ["dependencies"]
+    open-pull-requests-limit: 5
