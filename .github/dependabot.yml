@@ -1,0 +1,17 @@
+version: 2
+
+# dotFiles: shell/zsh configuration — no dependency manifests exist for
+# dependabot to manage today (no Brewfile/package.json/requirements).
+# The github-actions entry is future-proofing: it starts tracking the day a
+# workflow is added, with zero cost until then.
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "saturday"
+      time: "19:00"
+      timezone: Europe/Madrid
+    commit-message:
+      prefix: "deps(ci)"
+    labels: ["dependencies"]
