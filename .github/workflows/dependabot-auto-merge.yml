@@ -79,12 +79,15 @@ jobs:
 
           # One call for all three fields, then split them out in python.
           meta=$(gh pr view "$PR" --repo "$REPO" --json author,title,labels 2>/dev/null || echo '{}')
+          # gh reports bot authors as "app/dependabot"; the REST API says
+          # "dependabot[bot]". Accept every spelling of the same identity.
           author=$(printf '%s' "$meta" | python3 -c '
           import sys, json
           try: d = json.load(sys.stdin)
           except Exception: d = {}
           print((d.get("author") or {}).get("login", ""))')
-          if [ "$author" != "dependabot[bot]" ]; then
+          author_norm=$(printf '%s' "$author" | sed -E 's#^app/##; s#\[bot\]$##')
+          if [ "$author_norm" != "dependabot" ]; then
             echo "::notice::stage=idle pr=$PR reason=author=${author:-unknown}"
             exit 0
           fi
