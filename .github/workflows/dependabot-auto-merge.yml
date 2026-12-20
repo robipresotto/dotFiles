@@ -77,8 +77,8 @@ jobs:
           esac
           echo "::notice::stage=linked pr=$PR ($dbg)"
 
-          # One call for all three fields, then split them out in python.
-          meta=$(gh pr view "$PR" --repo "$REPO" --json author,title,labels 2>/dev/null || echo '{}')
+          # One call for all fields, then split them out in python.
+          meta=$(gh pr view "$PR" --repo "$REPO" --json author,title,labels,body 2>/dev/null || echo '{}')
           # gh reports bot authors as "app/dependabot"; the REST API says
           # "dependabot[bot]". Accept every spelling of the same identity.
           author=$(printf '%s' "$meta" | python3 -c '
@@ -102,7 +102,17 @@ jobs:
           try: d = json.load(sys.stdin)
           except Exception: d = {}
           print(",".join((l.get("name") or "") for l in (d.get("labels") or [])))')
-          echo "::notice::stage=classified pr=$PR labels=$labels"
+          # Labels are NOT dependable here: neither repo has the configured
+          # "dependencies" label, so dependabot's PRs arrive unlabelled (PR #1
+          # verified: labels=[]). CVE fixes are detected from the advisory
+          # markers dependabot always writes instead.
+          body=$(printf '%s' "$meta" | python3 -c '
+          import sys, json
+          try: d = json.load(sys.stdin)
+          except Exception: d = {}
+          print(((d.get("body") or "")[:4000]).replace("\r", " "))')
+
+          echo "::notice::stage=classified pr=$PR labels=${labels:-none}"
 
           # Dependabot titles are machine-generated: "… from <old> to <new>".
           # Anything unreadable (group PRs, hash pins, non-numeric majors) is a
@@ -114,8 +124,11 @@ jobs:
 
           verdict=hold
           reason=""
+          case "$title $body" in
+            *GHSA-*|*CVE-*|*vulnerab*) verdict=arm; reason="security update (advisory referenced) — green CI is the gate" ;;
+          esac
           case ",$labels," in
-            *,security,*) verdict=arm; reason="security-labelled — green CI is the gate" ;;
+            *,security,*) verdict=arm; reason="security label — green CI is the gate" ;;
             *,automerge,*) verdict=arm; reason="automerge label set by a human" ;;
           esac
           if [ "$verdict" = hold ]; then
