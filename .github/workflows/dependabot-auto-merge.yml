@@ -43,6 +43,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_PRS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
         run: |
           set -eu
 
@@ -50,23 +51,31 @@ jobs:
           # annotations are public — so the run reports how far it got.
           echo "::notice::stage=start run=$RUN_ID"
 
-          # Shape-tolerant parsing: this endpoint has returned both a bare array
-          # and {"pull_requests": […]}.
-          prjson=$(gh api "repos/$REPO/actions/runs/$RUN_ID/pulls" 2>/dev/null || echo '[]')
-          PR=$(printf '%s' "$prjson" | python3 -c '
+          # Prefer the event payload (no token scope needed); fall back to the
+          # REST link endpoint, and if BOTH fail, say so in the annotation —
+          # log downloads need a token here, so diagnostics go via notices.
+          PR=$(printf '%s' "$RUN_PRS" | python3 -c '
           import sys, json
-          try:
-              d = json.load(sys.stdin)
-          except Exception:
-              d = []
-          if isinstance(d, dict):
-              d = d.get("pull_requests") or d.get("items") or []
-          print(d[0].get("number", "") if d else "")')
+          try: d = json.load(sys.stdin)
+          except Exception: d = []
+          print(d[0].get("number", "") if isinstance(d, list) and d else "")' 2>/dev/null || echo '')
+          dbg="payload:${PR:-none}"
+
+          if [ -z "$PR" ]; then
+            apierr=$(gh api "repos/$REPO/actions/runs/$RUN_ID/pulls" 2>&1 >/tmp/prs.json || true)
+            PR=$(python3 -c '
+          import json
+          try: d = json.load(open("/tmp/prs.json"))
+          except Exception: d = []
+          if isinstance(d, dict): d = d.get("pull_requests") or []
+          print(d[0].get("number", "") if d else "")' 2>/dev/null || echo '')
+            dbg="$dbg api:${PR:+$PR}${PR:-$(printf '%s' "${apierr:-empty}" | head -c 90 | tr -d "\r\n")}"
+          fi
           case "$PR" in ''|*[!0-9]*)
-            echo "::notice::stage=idle reason=no linked PR"
+            echo "::notice::stage=idle reason=no linked PR ($dbg)"
             exit 0 ;;
           esac
-          echo "::notice::stage=linked pr=$PR"
+          echo "::notice::stage=linked pr=$PR ($dbg)"
 
           # One call for all three fields, then split them out in python.
           meta=$(gh pr view "$PR" --repo "$REPO" --json author,title,labels 2>/dev/null || echo '{}')
